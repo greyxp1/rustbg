@@ -7,7 +7,7 @@ use core::hint::unreachable_unchecked;
 use rustix::io::Errno;
 
 use crate::env::{get_env, get_envp};
-use crate::fmt_lite::StringOnStack;
+use crate::io::c_string;
 
 const SYS_FORK: usize = 57;
 const SYS_EXECVE: usize = 59;
@@ -32,11 +32,10 @@ pub unsafe fn exec_ffmpeg(argv: *const *const c_char) -> ! {
     } else {
       dir.trim_end_matches('/')
     };
-    let mut candidate = StringOnStack::<256>::new();
-    if dir.len() + "/ffmpeg".len() > candidate.capacity() {
+    let mut buf = [0; 256];
+    let Some(candidate) = c_string(&mut buf, format_args!("{dir}/ffmpeg")) else {
       continue;
-    }
-    candidate.push(dir).push("/ffmpeg");
+    };
     match unsafe { execve(candidate.as_ptr(), argv) } {
       Errno::ACCESS | Errno::NOENT | Errno::NOTDIR => continue,
       _ => break,

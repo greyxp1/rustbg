@@ -2,59 +2,61 @@
 #![no_main]
 
 mod cli;
-mod entry;
 mod env;
 mod error;
-mod fmt_lite;
 mod image;
 mod io;
 mod process;
 mod wayland;
 
-use core::ffi::{c_char, c_int};
-
-use crate::error::write_wire_diagnostic;
+use core::arch::global_asm;
+use core::ffi::{CStr, c_char};
 use wllib::dispatch::dispatch_once;
-use wllib::error::WireError::ConnectionClosed;
+use wllib::error::WireError;
 use wllib::registry::crawl;
 
-use crate::wayland::State;
+global_asm!(
+  ".global _start",
+  "_start:",
+  "xor ebp, ebp",
+  "pop rdi",
+  "mov rsi, rsp",
+  "and rsp, -16",
+  "call {entry}",
+  "mov edi, eax",
+  "mov eax, 231",
+  "syscall",
+  entry = sym entry,
+);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn main(argc: isize, argv: *const *mut c_char) -> c_int {
-  let config = match unsafe { cli::parse(argc, argv) } {
+// Linux supplies argc, argv, a null pointer, then the immutable environment vector.
+unsafe extern "C" fn entry(argc: usize, argv: *const *const c_char) -> i32 {
+  let args = unsafe { core::slice::from_raw_parts(argv, argc) };
+  unsafe { env::set_envp(argv.add(argc + 1)) };
+  let args = args
+    .iter()
+    .skip(1)
+    .map(|&arg| unsafe { CStr::from_ptr(arg) });
+  let config = match cli::parse(args) {
     Ok(config) => config,
     Err(status) => return status,
   };
-
-  let mut conn = match crate::env::connect_wayland() {
-    Ok(c) => c,
-    Err(e) => {
-      write_wire_diagnostic("[rustbg]", &e);
-      return 1;
-    }
-  };
-
-  let mut state = State::init(config);
-
-  if let Err(e) = crawl(&mut conn, &mut state) {
-    write_wire_diagnostic("[rustbg]", &e);
+  if let Err(err) = run(config) {
+    error::write_wire_diagnostic(err);
     return 1;
   }
+  0
+}
 
-  if let Err(e) = state.create_surfaces(&mut conn) {
-    write_wire_diagnostic("[rustbg]", &e);
-    return 1;
-  }
-
+fn run(config: cli::Config) -> Result<(), WireError> {
+  let mut conn = env::connect_wayland()?;
+  let mut state = wayland::State::init(config);
+  crawl(&mut conn, &mut state)?;
+  state.create_surfaces(&mut conn.split().1)?;
   loop {
     match dispatch_once(&mut conn, &mut state) {
-      Ok(()) => (),
-      Err(ConnectionClosed) => return 0,
-      Err(e) => {
-        write_wire_diagnostic("[rustbg]", &e);
-        return 1;
-      }
+      Err(WireError::ConnectionClosed) => return Ok(()),
+      result => result?,
     }
   }
 }

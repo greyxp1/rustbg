@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use wllib::error::WireError;
 use wllib::transport::{Connection, Io};
 
-use crate::fmt_lite::StringOnStack;
+use crate::io::c_string;
 
 static ENVP: AtomicPtr<*const c_char> = AtomicPtr::new(ptr::null_mut());
 
@@ -43,10 +43,8 @@ pub fn connect_wayland() -> Result<Connection, WireError> {
   let runtime = get_env("XDG_RUNTIME_DIR")
     .ok_or(WireError::InvalidPath)?
     .trim_end_matches('/');
-  let mut path = StringOnStack::<128>::new();
-  if runtime.len() + 1 + display.len() > path.capacity() {
-    return Err(WireError::InvalidPath);
-  }
-  path.push(runtime).push("/").push(display);
-  Io::connect(path.as_str()).map(Connection::from_io)
+  let mut buf = [0; 128];
+  let path =
+    c_string(&mut buf, format_args!("{runtime}/{display}")).ok_or(WireError::InvalidPath)?;
+  Io::connect(path.to_str().map_err(|_| WireError::InvalidPath)?).map(Connection::from_io)
 }

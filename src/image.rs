@@ -4,7 +4,7 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{MemfdFlags, memfd_create};
 
 use rustix::fs::{Mode, OFlags, open};
-use rustix::io::Errno;
+use rustix::io::{Errno, retry_on_intr};
 use rustix::pipe::{PipeFlags, SpliceFlags, pipe_with, splice};
 use rustix::process::{Pid, WaitOptions, waitpid};
 use rustix::stdio;
@@ -12,7 +12,7 @@ use wllib::error::SysResultExt;
 
 use crate::cli::Config;
 use crate::error::AppError;
-use crate::fmt_lite::StringOnStack;
+use crate::io::c_string;
 use crate::process::{Fork, exec_ffmpeg, exit, fork, reset_sigpipe};
 
 fn exec_into_fd<const N: usize>(
@@ -65,58 +65,38 @@ fn exec_into_fd<const N: usize>(
 
       // Always close the pipe and reap the child, including after a transfer error.
       drop(read_fd);
-      loop {
-        match waitpid(Pid::from_raw(pid as i32), WaitOptions::empty()) {
-          Err(Errno::INTR) => continue,
-          status => {
-            status.syserr("waitpid")?;
-            break;
-          }
-        }
-      }
+      retry_on_intr(|| waitpid(Pid::from_raw(pid as i32), WaitOptions::empty()))
+        .syserr("waitpid")?;
       result.syserr("splice")?;
 
       if offset != size {
-        return Err(AppError::ImageDecodeError);
+        return Err(AppError::Image(
+          "image decode error: FFmpeg produced fewer bytes than expected",
+        ));
       }
     }
   }
   Ok(())
 }
 
-fn load_and_scale(
-  out_width: u32,
-  out_height: u32,
-  fd: &OwnedFd,
-  size: usize,
-  config: &Config,
-) -> Result<(), AppError> {
-  let mut filter = StringOnStack::<256>::new();
-
-  // Retain the source pixels covering the target before scaling, rounding outward.
-  filter
-    .push("crop='min(iw,ceil(ih*")
-    .push(out_width)
-    .push("/")
-    .push(out_height)
-    .push("))':'min(ih,ceil(iw*")
-    .push(out_height)
-    .push("/")
-    .push(out_width)
-    .push("))':exact=1,scale=")
-    .push(out_width)
-    .push(":")
-    .push(out_height)
-    // Preserve the aspect ratio when the integer source crop differs from the target.
-    .push(":force_original_aspect_ratio=increase,crop=")
-    .push(out_width)
-    .push(":")
-    .push(out_height);
-
-  if config.blur != 0 {
-    filter.push(",gblur=sigma=").push(config.blur);
-  }
-
+pub fn get_image_fd(w: u32, h: u32, size: usize, config: &Config) -> Result<OwnedFd, AppError> {
+  let blur = core::fmt::from_fn(|f| {
+    if config.blur == 0 {
+      Ok(())
+    } else {
+      write!(f, ",gblur=sigma={}", config.blur)
+    }
+  });
+  // Crop outward before scaling, then remove the excess from the integer source crop.
+  let mut buf = [0; 256];
+  let filter = c_string(
+    &mut buf,
+    format_args!(
+      "crop='min(iw,ceil(ih*{w}/{h}))':'min(ih,ceil(iw*{h}/{w}))':exact=1,\
+     scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}{blur}"
+    ),
+  )
+  .ok_or(AppError::Image("image filter exceeds capacity"))?;
   let argv: [*const c_char; 13] = [
     c"ffmpeg".as_ptr(),
     c"-filter_threads".as_ptr(),
@@ -132,20 +112,13 @@ fn load_and_scale(
     c"-".as_ptr(),
     ptr::null(),
   ];
-  exec_into_fd(argv, fd, size)
-}
-
-pub fn get_image_fd(out_width: u32, out_height: u32, config: &Config) -> Result<OwnedFd, AppError> {
-  let stride = out_width * 4; // 4 bytes per pixel (BGRA)
-  let size = (stride * out_height) as usize;
-
   let fd = memfd_create(
     c"rustbg-wayland-shm",
     MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL,
   )
   .syserr("memfd_create")?;
 
-  load_and_scale(out_width, out_height, &fd, size, config)?;
+  exec_into_fd(argv, &fd, size)?;
 
   Ok(fd)
 }

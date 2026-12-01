@@ -9,13 +9,21 @@ use wllib::protocols::{
   zwlr_layer_surface_v1,
 };
 use wllib::registry::{GlobalHandler, bind, clamp_version};
-use wllib::transport::{Connection, Ctx};
+use wllib::transport::Ctx;
 use wllib::wire::{Message, Writer};
 
 use crate::image;
 
 const MAX_OUTPUTS: usize = 8;
 const WL_BUFFER_DESTROY: u16 = 0;
+
+fn request(cx: &Ctx<'_>, id: u32, opcode: u16, words: &[u32]) -> Result<(), WireError> {
+  let mut msg = Writer::<32>::new(id, opcode);
+  for &word in words {
+    msg.u32(word);
+  }
+  cx.send(msg.finish()?, &[])
+}
 
 #[derive(Default)]
 struct Global {
@@ -50,13 +58,9 @@ impl State {
     }
   }
 
-  pub fn create_surfaces(&mut self, conn: &mut Connection) -> Result<(), WireError> {
-    self.create_missing_surfaces(&mut conn.split().1)
-  }
-
   // Runs after the registry crawl and after every later global, so hotplugged outputs get a
   // surface once the compositor and layer shell are known.
-  fn create_missing_surfaces(&mut self, cx: &mut Ctx<'_>) -> Result<(), WireError> {
+  pub fn create_surfaces(&mut self, cx: &mut Ctx<'_>) -> Result<(), WireError> {
     if self.global.compositor_id == 0 || self.global.layer_shell_id == 0 {
       return Ok(());
     }
@@ -66,13 +70,12 @@ impl State {
       }
       let surf_id = cx.alloc()?;
       let layer_surf_id = cx.alloc()?;
-      let output_id = out.output_id;
-
-      let mut surf_msg = Writer::<16>::new(
+      request(
+        cx,
         self.global.compositor_id,
         wl_compositor::request::CREATE_SURFACE,
-      );
-      cx.send(surf_msg.u32(surf_id).finish()?, &[])?;
+        &[surf_id],
+      )?;
 
       let mut ls_msg = Writer::<256>::new(
         self.global.layer_shell_id,
@@ -81,29 +84,24 @@ impl State {
       ls_msg
         .u32(layer_surf_id)
         .u32(surf_id)
-        .u32(output_id)
+        .u32(out.output_id)
         .u32(zwlr_layer_shell_v1::layer::BACKGROUND)
-        .str(self.config.namespace.as_str());
+        .str(self.config.namespace);
       cx.send(ls_msg.finish()?, &[])?;
 
-      let mut anchor_msg =
-        Writer::<16>::new(layer_surf_id, zwlr_layer_surface_v1::request::SET_ANCHOR);
-      cx.send(
-        anchor_msg
-          .u32(zwlr_layer_surface_v1::anchor::ALL)
-          .finish()?,
-        &[],
+      request(
+        cx,
+        layer_surf_id,
+        zwlr_layer_surface_v1::request::SET_ANCHOR,
+        &[zwlr_layer_surface_v1::anchor::ALL],
       )?;
-
-      let mut ex_msg = Writer::<16>::new(
+      request(
+        cx,
         layer_surf_id,
         zwlr_layer_surface_v1::request::SET_EXCLUSIVE_ZONE,
-      );
-      cx.send(ex_msg.i32(-1).finish()?, &[])?;
-
-      let mut commit_msg = Writer::<8>::new(surf_id, wl_surface::request::COMMIT);
-      cx.send(commit_msg.finish()?, &[])?;
-
+        &[(-1i32) as u32],
+      )?;
+      request(cx, surf_id, wl_surface::request::COMMIT, &[])?;
       out.wl_surface_id = surf_id;
       out.layer_surface_id = layer_surf_id;
     }
@@ -122,7 +120,7 @@ impl State {
       (out.buffer_id, WL_BUFFER_DESTROY),
     ] {
       if id != 0 {
-        cx.send(Writer::<8>::new(id, opcode).finish()?, &[])?;
+        request(cx, id, opcode, &[])?;
       }
     }
     out.layer_surface_id = 0;
@@ -135,8 +133,7 @@ impl State {
   fn remove_output(cx: &Ctx<'_>, out: &mut Output) -> Result<(), WireError> {
     Self::destroy_surface(cx, out)?;
     if out.output_version >= 3 {
-      let mut release = Writer::<8>::new(out.output_id, wl_output::request::RELEASE);
-      cx.send(release.finish()?, &[])?;
+      request(cx, out.output_id, wl_output::request::RELEASE, &[])?;
     }
     *out = Output::default();
     Ok(())
@@ -157,69 +154,61 @@ impl State {
     let height = r.u32()?;
     r.finish()?;
 
-    let layer_surface_id = out.layer_surface_id;
-    let mut w_ack = Writer::<16>::new(
-      layer_surface_id,
+    request(
+      cx,
+      out.layer_surface_id,
       zwlr_layer_surface_v1::request::ACK_CONFIGURE,
-    );
-    w_ack.u32(serial);
-    cx.send(w_ack.finish()?, &[])?;
+      &[serial],
+    )?;
 
     if width == 0 || height == 0 || out.size == (width, height) {
       return Ok(());
     }
 
-    let fd = match image::get_image_fd(width, height, config) {
+    let stride = width * 4;
+    let size = stride * height;
+    let fd = match image::get_image_fd(width, height, size as usize, config) {
       Ok(fd) => fd,
       Err(e) => {
-        e.write_diagnostic();
+        e.report();
         return Ok(());
       }
     };
 
     let pool_id = cx.alloc()?;
     let buffer_id = cx.alloc()?;
-    let stride = (width * 4) as i32;
-
     let mut w_pool = Writer::<24>::new(shm_id, wl_shm::request::CREATE_POOL);
     w_pool.u32(pool_id);
-    w_pool.i32((width * height * 4) as i32);
+    w_pool.i32(size as i32);
     cx.send(w_pool.finish()?, &[fd.as_fd()])?;
 
-    let mut w_buf = Writer::<32>::new(pool_id, wl_shm_pool::request::CREATE_BUFFER);
-    w_buf.u32(buffer_id);
-    w_buf.i32(0); // offset
-    w_buf.i32(width as i32);
-    w_buf.i32(height as i32);
-    w_buf.i32(stride);
-    w_buf.u32(wl_shm::format::ARGB8888);
-    cx.send(w_buf.finish()?, &[])?;
-
-    let mut w_destroy = Writer::<8>::new(pool_id, wl_shm_pool::request::DESTROY);
-    cx.send(w_destroy.finish()?, &[])?;
-
-    let wl_surface_id = out.wl_surface_id;
-
-    let mut w_attach = Writer::<24>::new(wl_surface_id, wl_surface::request::ATTACH);
-    w_attach.u32(buffer_id);
-    w_attach.i32(0);
-    w_attach.i32(0);
-    cx.send(w_attach.finish()?, &[])?;
-
-    let mut w_dmg = Writer::<24>::new(wl_surface_id, wl_surface::request::DAMAGE_BUFFER);
-    w_dmg.i32(0);
-    w_dmg.i32(0);
-    w_dmg.i32(width as i32);
-    w_dmg.i32(height as i32);
-    cx.send(w_dmg.finish()?, &[])?;
-
-    let mut w_commit = Writer::<8>::new(wl_surface_id, wl_surface::request::COMMIT);
-    cx.send(w_commit.finish()?, &[])?;
+    request(
+      cx,
+      pool_id,
+      wl_shm_pool::request::CREATE_BUFFER,
+      &[
+        buffer_id,
+        0,
+        width,
+        height,
+        stride,
+        wl_shm::format::ARGB8888,
+      ],
+    )?;
+    request(cx, pool_id, wl_shm_pool::request::DESTROY, &[])?;
+    let surface = out.wl_surface_id;
+    request(cx, surface, wl_surface::request::ATTACH, &[buffer_id, 0, 0])?;
+    request(
+      cx,
+      surface,
+      wl_surface::request::DAMAGE_BUFFER,
+      &[0, 0, width, height],
+    )?;
+    request(cx, surface, wl_surface::request::COMMIT, &[])?;
 
     // Replace the surface content before releasing the previous buffer object.
     if out.buffer_id != 0 {
-      let mut destroy = Writer::<8>::new(out.buffer_id, WL_BUFFER_DESTROY);
-      cx.send(destroy.finish()?, &[])?;
+      request(cx, out.buffer_id, WL_BUFFER_DESTROY, &[])?;
     }
     out.buffer_id = buffer_id;
     out.size = (width, height);
@@ -242,7 +231,7 @@ impl GlobalHandler for State {
       "zwlr_layer_shell_v1" => (5, &mut self.global.layer_shell_id),
       "wl_output" => {
         let Some(out) = self.outputs.iter_mut().find(|out| out.output_id == 0) else {
-          write_stderr("Maximum outputs limit reached\n");
+          write_stderr(format_args!("Maximum outputs limit reached\n"));
           return Ok(());
         };
         let id = cx.alloc()?;
@@ -276,7 +265,7 @@ impl EventHandler for State {
         let version = r.u32()?;
         r.finish()?;
         self.on_global(cx, name, interface, version)?;
-        return self.create_missing_surfaces(cx);
+        return self.create_surfaces(cx);
       }
       r.finish()?;
       if header.opcode == wl_registry::event::GLOBAL_REMOVE

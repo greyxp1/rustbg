@@ -1,22 +1,12 @@
-use core::ffi::{CStr, c_char};
+use core::ffi::CStr;
 use rustix::fs::{Access, access};
 
-use crate::fmt_lite::StringOnStack;
 use crate::io::{write_stderr, write_stdout};
 
 pub struct Config {
-  pub image_path: StringOnStack<256>,
-  pub namespace: StringOnStack<256>,
+  pub image_path: &'static CStr,
+  pub namespace: &'static str,
   pub blur: u32,
-}
-impl Default for Config {
-  fn default() -> Self {
-    Self {
-      image_path: StringOnStack::new(),
-      namespace: StringOnStack::from("wallpaper"),
-      blur: 0,
-    }
-  }
 }
 
 const HELP: &str = concat!(
@@ -31,26 +21,21 @@ const HELP: &str = concat!(
 );
 
 fn invalid(message: &str) -> i32 {
-  write_stderr("[rustbg] ");
-  write_stderr(message);
-  write_stderr("\nUsage: rustbg [OPTIONS] IMAGE\nTry 'rustbg --help' for more information.\n");
+  write_stderr(format_args!(
+    "[rustbg] {message}\nUsage: rustbg [OPTIONS] IMAGE\nTry 'rustbg --help' for more information.\n"
+  ));
   1
 }
 
-/// # Safety
-/// `argv` must contain `argc` valid, null-terminated C strings.
-pub unsafe fn parse(argc: isize, argv: *const *mut c_char) -> Result<Config, i32> {
-  let mut config = Config::default();
-  if argc < 1 || argv.is_null() {
-    return Err(1);
-  }
-  let args = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
-  let mut args = args[1..]
-    .iter()
-    .map(|&arg| unsafe { CStr::from_ptr(arg) }.to_str());
+pub fn parse(mut args: impl Iterator<Item = &'static CStr>) -> Result<Config, i32> {
+  let mut image_path = None;
+  let mut namespace = "wallpaper";
+  let mut blur = 0;
   let mut positional = false;
-  while let Some(arg) = args.next() {
-    let arg = arg.map_err(|_| invalid("arguments must be UTF-8"))?;
+  while let Some(raw) = args.next() {
+    let arg = raw
+      .to_str()
+      .map_err(|_| invalid("arguments must be UTF-8"))?;
     if !positional && arg == "--" {
       positional = true;
     } else if !positional && (arg == "--help" || arg.starts_with("-h")) {
@@ -58,19 +43,13 @@ pub unsafe fn parse(argc: isize, argv: *const *mut c_char) -> Result<Config, i32
       return Err(0);
     } else if !positional && arg.starts_with('-') && arg != "-" {
       let (option, attached) = if let Some(long) = arg.strip_prefix("--") {
-        let (key, value) = long
+        long
           .split_once('=')
-          .map_or((long, None), |(k, v)| (k, Some(v)));
-        (key, value)
+          .map_or((long, None), |(k, v)| (k, Some(v)))
+      } else if let Some(value) = arg.strip_prefix("-n") {
+        ("namespace", (!value.is_empty()).then_some(value))
       } else {
-        if let Some(value) = arg.strip_prefix("-n") {
-          (
-            "namespace",
-            if value.is_empty() { None } else { Some(value) },
-          )
-        } else {
-          return Err(invalid("unknown option"));
-        }
+        return Err(invalid("unknown option"));
       };
       if option != "namespace" && option != "blur" {
         return Err(invalid("unknown option"));
@@ -79,12 +58,12 @@ pub unsafe fn parse(argc: isize, argv: *const *mut c_char) -> Result<Config, i32
         Some(value) => value,
         None => args
           .next()
-          .and_then(Result::ok)
+          .and_then(|arg| arg.to_str().ok())
           .filter(|value| !value.starts_with('-'))
           .ok_or_else(|| invalid("missing option value"))?,
       };
       if option == "blur" {
-        config.blur = value
+        blur = value
           .parse()
           .ok()
           .filter(|&n| n <= 1024)
@@ -94,21 +73,20 @@ pub unsafe fn parse(argc: isize, argv: *const *mut c_char) -> Result<Config, i32
         if value.is_empty() || value.len() > 227 {
           return Err(invalid("namespace must contain 1-227 bytes"));
         }
-        config.namespace.clear();
-        config.namespace.push(value);
+        namespace = value;
       }
     } else {
-      if !config.image_path.is_empty() || arg.is_empty() || arg.len() > config.image_path.capacity()
-      {
-        return Err(invalid("expected one image path of at most 255 bytes"));
+      if image_path.is_some() || arg.is_empty() {
+        return Err(invalid("expected one image path"));
       }
-      config.image_path.push(arg);
+      image_path = Some(raw);
     }
   }
-  if config.image_path.is_empty() {
-    return Err(invalid("no image path supplied"));
-  }
-  access(config.image_path.as_c_str(), Access::EXISTS)
-    .map_err(|_| invalid("cannot open image file"))?;
-  Ok(config)
+  let image_path = image_path.ok_or_else(|| invalid("no image path supplied"))?;
+  access(image_path, Access::EXISTS).map_err(|_| invalid("cannot open image file"))?;
+  Ok(Config {
+    image_path,
+    namespace,
+    blur,
+  })
 }
