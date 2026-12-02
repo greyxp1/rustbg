@@ -165,8 +165,17 @@ impl State {
       return Ok(());
     }
 
+    let Some(size) = width
+      .checked_mul(4)
+      .and_then(|stride| stride.checked_mul(height))
+      .filter(|&size| size <= i32::MAX as u32)
+    else {
+      write_stderr(format_args!(
+        "[rustbg] output size {width}x{height} exceeds buffer size limit\n"
+      ));
+      return Ok(());
+    };
     let stride = width * 4;
-    let size = stride * height;
     let fd = match image::get_image_fd(width, height, size as usize, config) {
       Ok(fd) => fd,
       Err(e) => {

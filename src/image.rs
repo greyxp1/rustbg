@@ -65,14 +65,13 @@ fn exec_into_fd<const N: usize>(
 
       // Always close the pipe and reap the child, including after a transfer error.
       drop(read_fd);
-      retry_on_intr(|| waitpid(Pid::from_raw(pid as i32), WaitOptions::empty()))
-        .syserr("waitpid")?;
+      let status = retry_on_intr(|| waitpid(Pid::from_raw(pid as i32), WaitOptions::empty()))
+        .syserr("waitpid")?
+        .and_then(|(_, status)| status.exit_status());
       result.syserr("splice")?;
 
-      if offset != size {
-        return Err(AppError::Image(
-          "image decode error: FFmpeg produced fewer bytes than expected",
-        ));
+      if offset != size || status != Some(0) {
+        return Err(AppError::Image("FFmpeg failed to decode image"));
       }
     }
   }
@@ -97,7 +96,7 @@ pub fn get_image_fd(w: u32, h: u32, size: usize, config: &Config) -> Result<Owne
     ),
   )
   .ok_or(AppError::Image("image filter exceeds capacity"))?;
-  let argv: [*const c_char; 13] = [
+  let argv: [*const c_char; 15] = [
     c"ffmpeg".as_ptr(),
     c"-filter_threads".as_ptr(),
     c"1".as_ptr(),
@@ -105,6 +104,8 @@ pub fn get_image_fd(w: u32, h: u32, size: usize, config: &Config) -> Result<Owne
     config.image_path.as_ptr(),
     c"-vf".as_ptr(),
     filter.as_ptr(),
+    c"-frames:v".as_ptr(),
+    c"1".as_ptr(),
     c"-f".as_ptr(),
     c"rawvideo".as_ptr(),
     c"-pix_fmt".as_ptr(),
